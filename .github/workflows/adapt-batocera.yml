@@ -1,0 +1,236 @@
+name: adapt-batocera
+
+# 官方镜像提供 L4（内核+initrd+rootfs），本流程只替换 L3（DTB + boot.scr）并重打包；
+# 需要 lima/换内核时，先由 build-kernel.yml 编译内核（原生 ARM64 runner），再连同模块一起注入。
+on:
+  workflow_dispatch:
+    inputs:
+      image_url:
+        description: '官方镜像直链（.img.gz 的 URL）'
+        required: true
+        default: 'https://mirrors.o2switch.fr/batocera/odroidn2/stable/44/batocera-s922x-odroidn2-44-20261116.img.gz'
+      board:
+        description: '板级预设名（boards/ 下的目录名）'
+        required: false
+        default: 'phicomm-t1'
+      kernel_mode:
+        description: '内核处理: none=保留官方(推荐 T1) / batocera-config=官方 6.6.56 配置重编(lima=y) / unifreq=Amlogic 补丁内核(需换模块)'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - batocera-config
+          - unifreq
+      dtb_source:
+        description: 'DTB 来源: repo=用 boards/<板>/ 里已有的文件 / armbian=云端下载 Armbian 镜像自动提取'
+        required: false
+        default: 'repo'
+        type: choice
+        options:
+          - repo
+          - armbian
+      armbian_tag:
+        description: '（dtb_source=armbian 时）ophub Release 标签'
+        required: false
+        default: 'Armbian_resolute_arm64_server_2026.12'
+      armbian_asset:
+        description: '（dtb_source=armbian 时）资产文件名'
+        required: false
+        default: 'Armbian_26.11.0_amlogic_s912-phicomm-t1_resolute_6.12.120_server_2026.12.01.img.gz'
+
+jobs:
+  kernel:
+    # 只有选 batocera-config / unifreq 时才编译内核
+    if: ${{ github.event.inputs.kernel_mode != 'none' }}
+    uses: ./.github/workflows/build-kernel.yml
+    with:
+      kernel_mode: ${{ github.event.inputs.kernel_mode }}
+
+  repack:
+    needs: [kernel]
+    if: always() && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Expand disk (free-runner trick)
+        run: |
+          set -e
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc 2>/dev/null || true
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile 2>/dev/null || true
+          avail=$(df --block-size=1G / | tail -1 | awk '{print $4}')
+          size=$(( avail - 4 ))
+          [ "${size}" -gt 0 ] || { echo "根分区可用空间不足: ${avail}G"; exit 1; }
+          sudo truncate -s "${size}G" /root.img
+          dev=$(sudo losetup --find --show /root.img)
+          sudo mkfs.xfs -f -i sparse=0 -b size=4096 "${dev}"
+          sudo mkdir -p /builder
+          sudo mount "${dev}" /builder
+          sudo chown -R runner:runner /builder
+          df -hT /builder
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            u-boot-tools dosfstools mtools squashfs-tools xz-utils
+
+      - name: Download official image
+        working-directory: /builder
+        env:
+          IMAGE_URL: ${{ github.event.inputs.image_url }}
+        run: |
+          set -e
+          mkdir -p img
+          curl -fL --retry 5 -C - -o img/image.img.gz "$IMAGE_URL"
+          stat -c'size=%s' img/image.img.gz
+          du -h img/image.img.gz
+
+      - name: Download kernel artifacts (if compiled)
+        if: ${{ github.event.inputs.kernel_mode != 'none' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-image
+          path: kernel-out/
+
+      - name: Download kernel modules (unifreq 模式)
+        if: ${{ github.event.inputs.kernel_mode == 'unifreq' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-modules
+          path: kmod-out/
+
+      - name: Fetch DTB from Armbian release
+        if: ${{ github.event.inputs.dtb_source == 'armbian' }}
+        working-directory: /builder
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.armbian_tag }}
+          ASSET: ${{ github.event.inputs.armbian_asset }}
+          BOARD: ${{ github.event.inputs.board }}
+        run: |
+          set -e
+          sudo apt-get install -y jq >/dev/null 2>&1 || true
+          asset_id=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/ophub/amlogic-s9xxx-armbian/releases/tags/$TAG" \
+            | jq -r --arg n "$ASSET" '.assets[] | select(.name == $n) | .id' | head -1)
+          echo "asset id: ${asset_id:-none}"
+          [ -n "$asset_id" ] && [ "$asset_id" != "null" ] || { echo "未找到资产: $ASSET"; exit 1; }
+
+          curl -fL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            "https://api.github.com/repos/ophub/amlogic-s9xxx-armbian/releases/assets/$asset_id" \
+            -o armbian.img.gz
+          ls -la armbian.img.gz
+          gunzip armbian.img.gz
+
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/boards/$BOARD/board.env"
+          python3 "$GITHUB_WORKSPACE/scripts/extract-dtb.py" armbian.img \
+            "$GITHUB_WORKSPACE/boards/$BOARD/$DTB_FILE" --list
+          rm -f armbian.img
+          python3 "$GITHUB_WORKSPACE/dtb-info.py" "$GITHUB_WORKSPACE/boards/$BOARD/$DTB_FILE" | head -12 || true
+
+      - name: Decompress
+        working-directory: /builder
+        run: |
+          set -e
+          gunzip img/image.img.gz
+          mv img/image.img image.img
+          df -hT /builder
+
+      - name: Repack board files
+        working-directory: /builder
+        env:
+          BOARD: ${{ github.event.inputs.board }}
+          MODE: ${{ github.event.inputs.kernel_mode }}
+          WORKDIR: /builder
+        run: |
+          set -e
+          KERNEL_OVERRIDE=""
+          MODULES_DIR=""
+          if [ "$MODE" != "none" ]; then
+            KERNEL_OVERRIDE="$GITHUB_WORKSPACE/kernel-out/Image"
+            [ -f "$KERNEL_OVERRIDE" ] || { echo "未找到内核 Image"; ls -la "$GITHUB_WORKSPACE/kernel-out"; exit 1; }
+          fi
+          if [ "$MODE" = "unifreq" ]; then
+            MODULES_DIR="$GITHUB_WORKSPACE/kmod-out/modules"
+            mkdir -p "$MODULES_DIR"
+            tar -xzf "$GITHUB_WORKSPACE/kmod-out/modules.tar.gz" -C "$MODULES_DIR"
+            ls "$MODULES_DIR/lib/modules"
+          fi
+          # 脚本从仓库根目录运行（boards/ 与 scripts/ 在那里），镜像在 /builder
+          cd "$GITHUB_WORKSPACE"
+          KERNEL_OVERRIDE="$KERNEL_OVERRIDE" MODULES_DIR="$MODULES_DIR" \
+            bash scripts/repack.sh "$BOARD" /builder/image.img
+
+      - name: Verify image
+        working-directory: /builder
+        run: |
+          set -e
+          sudo sfdisk -d image.img
+          mdir -i image.img@@2097152 ::/boot | head -30
+          df -hT /builder
+
+      - name: Compress and split
+        working-directory: /builder
+        env:
+          BOARD: ${{ github.event.inputs.board }}
+        run: |
+          set -e
+          OUT="batocera-$BOARD-44.img.gz"
+          gzip -1 -c image.img > "$OUT"
+          rm -f image.img
+          split -b 1900M -d "$OUT" part.
+          sha256sum "$OUT" part.* > sha256.txt
+          cat sha256.txt
+          rm -f "$OUT"
+          ls -la
+
+      - name: Publish to Release
+        working-directory: /builder
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOARD: ${{ github.event.inputs.board }}
+          MODE: ${{ github.event.inputs.kernel_mode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -e
+          TAG="batocera-${BOARD}-44"
+          declare -A HINT=(
+            [none]="官方内核（仅换 DTB）"
+            [batocera-config]="官方 6.6.56 配置重编（DRM_LIMA=y，模块沿用官方）"
+            [unifreq]="unifreq 内核 + ophub config（模块已注入 squashfs）"
+          )
+          cat > notes.md <<EOF
+          Batocera 44 适配镜像（板型: ${BOARD}）
+
+          - 内核处理: ${HINT[$MODE]}
+          - 来源镜像: ${{ github.event.inputs.image_url }}
+          - 构建记录: ${RUN_URL}
+
+          ## 使用
+          1. 下载全部 part 分卷（单个 <1.9 GiB）
+          2. Windows 合并: \`copy /b part-00+part-01 batocera.img.gz\`
+          3. Linux: \`cat part-* > batocera.img.gz\`
+          4. 按 sha256.txt 校验后解压写卡
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --title "Batocera 44 · ${BOARD}" --notes-file notes.md
+          fi
+          gh release upload "$TAG" part.* sha256.txt --clobber
+
+      - name: Summary
+        run: |
+          echo "### 产物已上传到 Release: batocera-${{ github.event.inputs.board }}-44" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat /builder/sha256.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
