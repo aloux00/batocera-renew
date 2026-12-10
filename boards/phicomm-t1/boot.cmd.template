@@ -1,0 +1,19 @@
+# 引导脚本模板：vendor u-boot（Amlogic 2015.01 系）执行
+# 占位符 @@XX@@ 由 boards/<板名>/board.env 提供的值替换
+# 结构固定：fatload 三个文件 → initrd_size 必须紧跟 initrd 那行 fatload → booti
+# 注意：arm64 raw Image 必须用 booti（bootm 会报 Bad Linux ARM64 Image magic）
+
+setenv bootargs "@@BOOT_ARGS@@"
+
+setenv kernel_img   @@KERNEL_ADDR@@
+setenv fdt_addr     @@FDT_ADDR@@
+setenv initrd_addr  @@INITRD_ADDR@@
+
+echo "== Batocera: loading kernel/dtb/initrd =="
+fatload @@MMC_DEV@@ ${fdt_addr}    boot/@@DTB_FILE@@
+fatload @@MMC_DEV@@ ${kernel_img}  boot/linux
+fatload @@MMC_DEV@@ ${initrd_addr} boot/initrd.lz4
+setenv initrd_size ${filesize}
+
+echo "== booti =="
+booti ${kernel_img} ${initrd_addr}:${initrd_size} ${fdt_addr}
