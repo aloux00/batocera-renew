@@ -1,0 +1,132 @@
+name: build-kernel
+
+# 可复用内核编译工作流：由 adapt-batocera.yml 调用，也可单独手动运行。
+# 运行器：ubuntu-24.04-arm（公开仓库免费的原生 ARM64），无需交叉工具链；
+# 若仓库为私有或改用 x86 runner，脚本会自动检测并启用 aarch64 交叉编译。
+#
+# 两种模式：
+#   batocera-config : vanilla linux-6.6.56 + Batocera 官方 44 配置 + DRM_LIMA=y
+#                     → 版本号与 rootfs 模块一致（vermagic 匹配），只替换 Image，不动 squashfs
+#   unifreq         : unifreq/linux-6.6.y（含 Amlogic 私有补丁）+ ophub stable config-6.6
+#                     → 内核版本随源码（当前 6.6.164），必须连模块一起替换（squashfs 手术）
+
+on:
+  workflow_call:
+    inputs:
+      kernel_mode:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      kernel_mode:
+        description: '编译模式'
+        required: true
+        type: choice
+        default: batocera-config
+        options:
+          - batocera-config
+          - unifreq
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Expand disk (free-runner trick)
+        run: |
+          set -e
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc 2>/dev/null || true
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile 2>/dev/null || true
+          avail=$(df --block-size=1G / | tail -1 | awk '{print $4}')
+          size=$(( avail - 4 ))
+          [ "${size}" -gt 0 ] || { echo "根分区可用空间不足: ${avail}G"; exit 1; }
+          sudo truncate -s "${size}G" /root.img
+          dev=$(sudo losetup --find --show /root.img)
+          sudo mkfs.xfs -f -i sparse=0 -b size=4096 "${dev}"
+          sudo mkdir -p /builder
+          sudo mount "${dev}" /builder
+          sudo chown -R runner:runner /builder
+          df -hT /builder
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc flex bison libssl-dev libelf-dev cpio rsync xz-utils kmod
+
+      - name: Detect toolchain (native arm64 or x86 cross)
+        run: |
+          if [ "$(uname -m)" = "aarch64" ]; then
+            echo "CROSS=" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+            echo "CROSS=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fetch source and config
+        working-directory: /builder
+        run: |
+          set -e
+          if [ "${{ inputs.kernel_mode }}" = "unifreq" ]; then
+            git clone -q --depth 1 https://github.com/unifreq/linux-6.6.y src
+            curl -fL -o src/.config \
+              https://raw.githubusercontent.com/ophub/kernel/main/kernel-config/release/stable/config-6.6
+            chmod +x src/scripts/config
+            src/scripts/config --file src/.config -e DRM_LIMA -e DRM_PANFROST
+            ver=$(make -s -C src kernelversion)
+            echo "版本（unifreq + ophub config）: ${ver}"
+          else
+            curl -fL --retry 5 -o linux.tar.xz \
+              https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.56.tar.xz
+            tar -xf linux.tar.xz
+            mv linux-6.6.56 src
+            cp "$GITHUB_WORKSPACE/config/batocera-44-6.6.56.config" src/.config
+            chmod +x src/scripts/config
+            src/scripts/config --file src/.config -e DRM_LIMA
+            echo "版本（vanilla + Batocera 官方 config）: $(make -s -C src kernelversion)"
+          fi
+
+      - name: Build Image (unifreq 模式额外编 modules)
+        working-directory: /builder/src
+        run: |
+          set -e
+          VARS="ARCH=arm64"
+          [ -n "${CROSS:-}" ] && VARS="${VARS} CROSS_COMPILE=${CROSS}"
+          make ${VARS} olddefconfig
+          grep -E '^CONFIG_DRM_(LIMA|PANFROST)' .config
+          make ${VARS} -j"$(nproc)" Image
+          cp arch/arm64/boot/Image /builder/Image
+          ls -la /builder/Image
+
+          if [ "${{ inputs.kernel_mode }}" = "unifreq" ]; then
+            make ${VARS} -j"$(nproc)" modules
+            make ${VARS} INSTALL_MOD_PATH=/builder/kmod INSTALL_MOD_STRIP=1 modules_install
+            ( cd /builder/kmod && tar -czf /builder/modules.tar.gz lib/modules )
+            ls -la /builder/modules.tar.gz
+          fi
+
+      - name: Stage artifacts in workspace
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp /builder/Image "$GITHUB_WORKSPACE/out/Image"
+          if [ -f /builder/modules.tar.gz ]; then cp /builder/modules.tar.gz "$GITHUB_WORKSPACE/out/modules.tar.gz"; fi
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - name: Upload kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image
+          path: out/Image
+          retention-days: 7
+
+      - name: Upload kernel modules (unifreq 模式)
+        if: ${{ inputs.kernel_mode == 'unifreq' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-modules
+          path: out/modules.tar.gz
+          retention-days: 7
