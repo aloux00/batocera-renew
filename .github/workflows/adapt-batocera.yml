@@ -197,6 +197,7 @@ jobs:
         working-directory: /builder
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           BOARD: ${{ github.event.inputs.board }}
           MODE: ${{ github.event.inputs.kernel_mode }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -221,12 +222,12 @@ jobs:
           3. Linux: \`cat part-* > batocera.img.gz\`
           4. 按 sha256.txt 校验后解压写卡
           EOF
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file notes.md
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md
           else
-            gh release create "$TAG" --title "Batocera 44 · ${BOARD}" --notes-file notes.md
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Batocera 44 · ${BOARD}" --notes-file notes.md
           fi
-          gh release upload "$TAG" part.* sha256.txt --clobber
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" part.* sha256.txt --clobber
 
       - name: Summary
         run: |
